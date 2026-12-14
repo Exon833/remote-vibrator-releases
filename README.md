@@ -1,0 +1,52 @@
+`There is a test server at 212.142.75.88:7777 if any of you want to test it`
+
+# Remote Vibrator
+
+This repository only hosts release downloads; the source code is private.
+
+Hold a button on one phone and every other phone connected to the same server with the same password vibrates, with the same timing. Phones in a group can also send each other text messages, which arrive as notifications, and vibration patterns you design in the app.
+
+- **Server:** C++20, with a text UI built on [FTXUI](https://github.com/ArthurSonzogni/FTXUI). It relays messages between connected phones.
+- **Client:** an Android app (Android 10 or newer) built with Kotlin and Jetpack Compose. It uses Material You colours and stays connected in the background through a foreground service.
+
+## Security
+
+- **End-to-end encryption:** vibrations, patterns and messages are encrypted on the phone with a key derived from the group password, so the server only relays data it can't read. The server never sees the password either. The app derives the keys itself: PBKDF2-HMAC-SHA256 (600,000 iterations) on the password, then HKDF splits that into a login token (the only thing sent to the server) and the group key. Each frame is AES-256-GCM with a random nonce and is padded to a fixed size, so the server can't tell a vibration from a message. A per-sender counter stops the server from replaying frames within a session.
+- **What the server can still see:** IP addresses, which connections share a group, how many phones are in it, and when frames are sent, which reveals the rhythm of a live hold (a pattern goes out as one frame). A malicious server operator can also try to guess weak group passwords offline from the login token, so use a long, random password for a private group. The open group (empty password) has a key anyone can compute, so it isn't private from the server.
+- **Transport:** all traffic also uses TLS 1.3 only. On its first run the server creates its own self-signed certificate (`cert.pem` and `key.pem` in its working directory).
+- **Certificate checking:** the app remembers the server's certificate on the first connection (trust on first use). It refuses to connect if the certificate later changes. Check the fingerprint the app pins against the one shown at the top of the server's screen.
+- **Passwords:** the app never sends, logs or stores passwords in plain text (saved ones are encrypted, see below). The server groups phones by a salted hash of the login token and allows 5 login attempts per IP per minute.
+- **Limits:** the server accepts at most 128 app connections, and 8 per IP; browsers on ports 80/443 have a separate budget. It drops clients that are idle or never log in, and rejects lines over 512 bytes.
+- **Versions:** end-to-end encryption needs app and server 1.5.0 or newer. The 1.5 app shows "This server doesn't support end-to-end encryption" on an older server, and a 1.5 server refuses older apps (they update themselves when opened).
+
+## Running
+
+1. **Server:** download `rv_server.exe` (Windows) or `rv_server-linux-x86_64` (Linux; run `chmod +x` on it first) from the [releases](../../releases) and run it as `rv_server [port]`. The default port is 7777. The server also listens on ports 80 and 443 when it can, and redirects web browsers to this page. On Linux those ports need root, so the server skips them and logs a note. Allow the port through your firewall, and set up port forwarding on your router if phones connect from outside your network. Press `q` to quit.
+   On Linux, download the file itself (a release page or `/blob/` link gives you an HTML page, and running that fails with `syntax error near unexpected token 'newline'`):
+   ```sh
+   curl -LO https://github.com/Exon833/remote-vibrator-releases/releases/latest/download/rv_server-linux-x86_64
+   chmod +x rv_server-linux-x86_64 && ./rv_server-linux-x86_64 7777
+   ```
+2. **App:** install `RemoteVibrator-*.apk` (allow installs from unknown sources). Enter the server's address, port and a shared password. Allow notifications when asked.
+
+**Patterns:** the row under the message box is a quick menu. Tap a pattern to send it, long-press it to edit, or tap **+ New**. In the editor, press **Record** and tap a rhythm on the pad, or adjust each step's vibrate and pause times with the sliders; **Preview** plays it on your phone. A pattern goes out as one message and each phone plays it locally, so its timing stays exact even when the connection is slow or uneven, as it often is over Tor. Patterns can have up to 24 steps and last up to 30 seconds.
+
+**Game controllers:** with a Bluetooth controller connected (tested with an Xbox Wireless Controller), a card under the Hold button lets the controller vibrate for incoming buzzes and patterns, sets how strongly with an **Intensity** slider (you feel a short test buzz when you let go of it), and can turn the phone's own vibration off. The controller vibrates in the background too. Its buttons work as the Hold button: A, B, X, Y, the bumpers, the stick clicks and the triggers (past halfway); Start, Select and the home button keep their usual jobs. Android only sends controller buttons to the app on screen, so they work as Hold only while the app is open.
+
+Tick **Save** to keep the server as a profile, or **Auto-connect** to also connect to it automatically when the app opens, after a reboot, and after the app is updated or killed. Saved passwords are encrypted with a key held in the Android Keystore. On launch the app checks the latest release in [remote-vibrator-releases](https://github.com/Exon833/remote-vibrator-releases). If there's a newer version, it downloads the APK and Android asks you to confirm the install. Android only accepts the update if it's signed with the same key as the installed app.
+
+Tick **Connect through Tor** to route the connection through Tor, which is built into the app: there's no need for Orbot, and it works alongside another VPN such as WireGuard. TLS and the certificate pin still apply end to end. Every connection and reconnect uses fresh SOCKS credentials, so Tor builds a new circuit each time. Tor resolves the server's name, so the phone does no DNS lookup. `.onion` addresses always go through Tor. The first time you connect to a server over Tor, the app shows its certificate fingerprint and asks you to confirm it; compare it with the fingerprint the server prints when it starts. If Tor can't connect, the app won't fall back to a direct connection. Tor exit relays can't reach private addresses (such as 192.168.x.x or 10.x.x.x), so use the server's public address or domain. While any profile uses Tor, update checks also go through Tor. Bundling Tor makes the APK about 29 MB.
+
+The app keeps a permanent notification while it's connected. It keeps the phone partly awake, which uses battery, and reconnects automatically if the connection drops. If your phone's battery saver kills it anyway, set the app's battery usage to "Unrestricted".
+
+## Protocol
+
+The protocol is text with one command per line (`\n`), sent over TLS. A line can be at most 512 bytes.
+
+| Client to server | Server to client |
+|---|---|
+| `AUTH2 <token>`: 64 lowercase hex characters, derived from the password on the phone | `OK`, `ERR auth`, `ERR rate` |
+| `E <base64>`: a sealed frame, relayed to the rest of the group | `E <sender id> <base64>`, `PEERS <n>`, `LEFT <sender id>` when a phone disconnects |
+| `PING` | `PONG` |
+
+Inside a sealed frame (end-to-end, the server can't read it) the body is one of `ON <ms>`, `OFF <ms>` (the sender's clock, so receivers replay the exact timing), `MSG <text>` or `PAT <vibrate>,<pause>,<vibrate>,...` (milliseconds).
